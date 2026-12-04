@@ -191,6 +191,90 @@ CREATE TABLE IF NOT EXISTS events (
     consignment_id INTEGER,
     detail_json    TEXT NOT NULL
 );
+
+-- --------------------------------------------------------------------------
+-- emergency transfer: stations, trips, rescue orders and booked legs
+-- --------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS stations (
+    id         INTEGER PRIMARY KEY,
+    code       TEXT NOT NULL UNIQUE,
+    name       TEXT,
+    cold_room  INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trips (
+    id               INTEGER PRIMARY KEY,
+    code             TEXT NOT NULL UNIQUE,
+    origin_station_id INTEGER NOT NULL REFERENCES stations(id),
+    dest_station_id   INTEGER NOT NULL REFERENCES stations(id),
+    depart_slot      INTEGER NOT NULL,
+    arrive_slot      INTEGER NOT NULL,
+    temp_c           REAL NOT NULL,
+    capacity         INTEGER NOT NULL,
+    accepting        INTEGER NOT NULL DEFAULT 1,
+    created_at       INTEGER NOT NULL,
+    CHECK (arrive_slot > depart_slot),
+    CHECK (capacity >= 1)
+);
+CREATE INDEX IF NOT EXISTS idx_trips_slots ON trips(depart_slot, code);
+
+CREATE TABLE IF NOT EXISTS box_cold_zones (
+    box_id      INTEGER PRIMARY KEY REFERENCES boxes(id),
+    temp_min_c  REAL NOT NULL,
+    temp_max_c  REAL NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    CHECK (temp_max_c >= temp_min_c)
+);
+
+CREATE TABLE IF NOT EXISTS rescue_orders (
+    id                     INTEGER PRIMARY KEY,
+    code                   TEXT NOT NULL UNIQUE,
+    destination_station_id INTEGER NOT NULL REFERENCES stations(id),
+    latest_slot            INTEGER NOT NULL,
+    status                 TEXT NOT NULL DEFAULT 'booked',
+    created_at             INTEGER NOT NULL,
+    updated_at             INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rescue_order_boxes (
+    id                 INTEGER PRIMARY KEY,
+    rescue_order_id    INTEGER NOT NULL REFERENCES rescue_orders(id),
+    box_id             INTEGER NOT NULL REFERENCES boxes(id),
+    origin_station_id  INTEGER NOT NULL REFERENCES stations(id),
+    earliest_slot      INTEGER NOT NULL,
+    UNIQUE (rescue_order_id, box_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rescue_order_boxes_box
+    ON rescue_order_boxes(box_id);
+
+-- A leg is one booked ride of one box on one trip.  ``seq`` orders the legs
+-- of a box.  Statuses: reserved -> loaded -> arrived, or reserved -> released.
+CREATE TABLE IF NOT EXISTS transfer_legs (
+    id                   INTEGER PRIMARY KEY,
+    rescue_order_box_id  INTEGER NOT NULL REFERENCES rescue_order_boxes(id),
+    trip_id              INTEGER NOT NULL REFERENCES trips(id),
+    seq                  INTEGER NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'reserved',
+    loaded_at            INTEGER,
+    arrived_at           INTEGER,
+    released_at          INTEGER,
+    created_at           INTEGER NOT NULL,
+    UNIQUE (rescue_order_box_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_legs_trip_status ON transfer_legs(trip_id, status);
+CREATE INDEX IF NOT EXISTS idx_legs_box ON transfer_legs(rescue_order_box_id, seq);
+
+-- Caller-supplied operation ids for idempotent writes (survive restart).
+CREATE TABLE IF NOT EXISTS operations (
+    op_id        TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status_code  INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+);
 """
 
 
@@ -354,6 +438,18 @@ def require_box(conn, code_or_id):
 
 def require_instrument(conn, code_or_id):
     return _require(conn, "instruments", code_or_id, "instrument")
+
+
+def require_station(conn, code_or_id):
+    return _require(conn, "stations", code_or_id, "station")
+
+
+def require_trip(conn, code_or_id):
+    return _require(conn, "trips", code_or_id, "trip")
+
+
+def require_rescue_order(conn, code_or_id):
+    return _require(conn, "rescue_orders", code_or_id, "rescue order")
 
 
 def row_to_dict(row) -> Optional[dict]:

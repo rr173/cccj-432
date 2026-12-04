@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 from . import db as dbm
-from . import service
+from . import service, transfer
 from .errors import ApiError
 
 ROUTES = []
@@ -162,6 +162,78 @@ def post_close(conn, params):
 @route("POST", "/reconciliation-lines/(?P<id>[^/]+)/difference-review")
 def post_diff_review(conn, params):
     return 200, service.review_difference(conn, params.id, params.body)
+
+
+# -- emergency transfer ------------------------------------------------------
+
+@route("POST", "/stations")
+def post_station(conn, params):
+    return 201, transfer.create_station(conn, params.body)
+
+
+@route("GET", "/stations")
+def get_stations(conn, params):
+    return 200, {"items": transfer.list_stations(conn)}
+
+
+@route("POST", "/trips")
+def post_trip(conn, params):
+    return 201, transfer.create_trip(conn, params.body)
+
+
+@route("GET", "/trips")
+def get_trips(conn, params):
+    return 200, {"items": transfer.list_trips(conn)}
+
+
+@route("GET", "/trips/(?P<code>[^/]+)")
+def get_trip(conn, params):
+    return 200, transfer.trip_view(conn, params.code)
+
+
+@route("POST", "/trips/(?P<code>[^/]+)/stop-accepting")
+def post_stop_accepting(conn, params):
+    return transfer.stop_accepting(conn, params.code, params.body)
+
+
+@route("POST", "/boxes/(?P<code>[^/]+)/cold-zone")
+def post_cold_zone(conn, params):
+    return 200, transfer.set_cold_zone(conn, params.code, params.body)
+
+
+@route("GET", "/boxes/(?P<code>[^/]+)/transfer")
+def get_box_transfer(conn, params):
+    return 200, transfer.box_transfer_view(conn, params.code)
+
+
+@route("POST", "/rescue-orders")
+def post_rescue_order(conn, params):
+    return transfer.create_rescue_order(conn, params.body)
+
+
+@route("GET", "/rescue-orders")
+def get_rescue_orders(conn, params):
+    return 200, {"items": transfer.list_rescue_orders(conn)}
+
+
+@route("GET", "/rescue-orders/(?P<code>[^/]+)")
+def get_rescue_order(conn, params):
+    return 200, transfer.rescue_order_view(conn, params.code)
+
+
+@route("POST", "/rescue-orders/(?P<code>[^/]+)/reroute")
+def post_reroute(conn, params):
+    return transfer.reroute_order(conn, params.code, params.body)
+
+
+@route("POST", "/rescue-orders/(?P<code>[^/]+)/boxes/(?P<box>[^/]+)/load")
+def post_load_box(conn, params):
+    return transfer.load_box(conn, params.code, params.box, params.body)
+
+
+@route("POST", "/rescue-orders/(?P<code>[^/]+)/boxes/(?P<box>[^/]+)/arrive")
+def post_arrive_box(conn, params):
+    return transfer.report_arrival(conn, params.code, params.box, params.body)
 
 
 class Params:
