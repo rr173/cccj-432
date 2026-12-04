@@ -30,12 +30,13 @@ python3 -I seed_transfer_demo.py --base http://127.0.0.1:8090
 
 脚本内的成功写操作都带固定 `op_id`，重跑只会回放首次结果，不会重复占用舱位。
 
-测试（82 个，全部通过）：
+测试（116 个，全部通过）：
 
 ```bash
 python3 -I run_tests.py          # 全部
 python3 -I run_tests.py engine   # 纯引擎
 python3 -I run_tests.py http     # 端到端 HTTP
+python3 -I run_tests.py coldroom # 冷房分装/召回/告知
 ```
 
 ## 判定语义
@@ -193,6 +194,114 @@ python3 -I run_tests.py http     # 端到端 HTTP
 - 每个成功写操作必须带调用方 `op_id`。同号同内容重送返回首次结果（含首次状态码/响应体，落库在 `operations` 表，重启后仍生效）；同号改内容返回 `409 op_id_conflict`。**校验失败不消耗 op_id**，修正后可复用。
 
 
+## 冷房分装、批次召回与客户告知
+
+合作社冷房把成批来货分装成带独立封签的包裹，包裹还能再次分装。供货批次召回时，站点要拦下在库受影响库存，并知道已交货的货该通知谁；分装单更正（串写补正）后，还要能纠正已经发出的通知。这一整套业务实现在 `coldchain/coldroom.py`，沿用 `stations` 站点登记与同一个 SQLite 库，与既有温区判定/应急转运互不干扰。
+
+### 可复跑演示
+
+```bash
+# 终端 1
+python3 -I runner.py --db data/coldroom_demo.sqlite3 --port 8091
+# 终端 2（可反复重跑：固定 op_id 回放首次写结果；确认按待办 id 幂等）
+python3 -I seed_coldroom_demo.py --base http://127.0.0.1:8091
+```
+
+演示脚本走完「收货两批次 → 串写分装单（来源封签互换）→ 两整包交货带回执 → 按批次召回 → 确认召回待办 → 完整更正分装单 → 分别确认更正待办与新召回待办 → 第二批次召回/解除/更正」全流程，并打印每起召回当前涉及的在库封签、已交货回执、确认记录与可核对来源链。
+
+### 领域语义
+
+- **登记**：在已登记站点（`POST /stations`，冷房站点建议 `cold_room: true`）收货时登记供货批次 `batch`、唯一封签 `seal` 和**正整数**重量 `weight`。批次可由收货自动建档，也可先用 `POST /coldroom/batches` 登记（带 `supplier`）。
+- **分装单**：一次分装在**同一站点**、一个立即事务内**一次性用完**一组仍在库（`status=in_stock`）且**未命中任何生效召回**的输入包裹；生成若干**新封签**产出包裹。提交完整矩阵：每个产出逐个注明从每个输入取的正整数重量。
+  - 守恒：每个输入的分配重量之和必须等于其登记总重；每个产出的重量等于其分配之和（若显式给 `weight` 则必须相等）。任一不平返回 `409 weight_mismatch` 且整单回滚，不留任何封签/状态变更。
+  - 输入封签必须存在、同站、在库、未封存；产出封签不得与既有封签重复。
+  - 分装后输入包裹置 `consumed`，产出为 `output` 类在库包裹。
+- **来源批次**：来自同一包裹的**任何正重量**都携带该包裹的**全部**来源批次。因此产出的来源批次集合 = 其当前矩阵各输入来源集合的并集，沿当前修订版分装单递归到收货叶子。重量大小不影响归属，只有「哪条正重量边存在」影响。
+- **更正**：`POST /coldroom/repacks/{code}/corrections` 按**完整分装单**提交；必须保持原输入/产出封签集合，以及每个输入、产出的**各自总重**（行和/列和不变）。每次提交生成新 `revision` 并保留全部历史矩阵；已发生的后续分装与交货原样有效（封签与总重不变，后续平衡不被破坏），所有后代包裹的来源按新矩阵**实时重判**。
+- **召回与封存**：值班员按供货批次发起**具名召回**（`code` 唯一）或解除。召回 `active → lifted`，记录永不删除。同一包裹可同时命中多起召回。在库包裹只要命中任一生效召回即视为封存（视图 `sealed=true`、`matched_recalls=[...]`）；**交货与分装入口都拦截**，返回 `409 parcel_sealed` 并列出命中召回。解除一项或更正来源后，仍命中其他召回的包裹继续封存。
+- **交货**：一次交出**整包**，记录 `customer` 与全局唯一 `receipt` 回执。交货后包裹置 `delivered`，不能再次交货（`parcel_already_delivered`），也不能用于分装（`parcel_not_in_stock`/`parcel_used_in_repack`）；回执号重复返回 `receipt_exists`。
+- **告知待办状态机**：对**每起召回 × 每张交货回执**，在每次写操作（召回发起/解除、分装、更正、交货、确认）的同一事务内执行对账：
+  - `hit` = 该召回仍生效 **且** 回执包裹当前来源含其批次（召回解除或来源被更正掉都算不命中）。
+  - `last` = 该 (召回, 回执) 对最近一条**已确认**告知的类型：`recall`（召回告知）/ `correction`（更正告知）/ 无。
+  - `hit=true` 且 `last ≠ recall`（没发过，或最后发的是更正）→ 生成 **recall 待办**。
+  - `hit=false` 且 `last=recall`（最后发的是召回，现已不命中）→ 生成 **correction 待办**。
+  - 其余情况无待办。
+  - 不再需要的 `open` 待办立即置 `invalidated`（`invalidate_reason=no_longer_needed`）；同一需求之后再次出现会创建**全新 id/code** 的待办。用旧 id 确认返回 `409 todo_invalidated`（details 里给出当前 open 待办），绝不能用旧编号确认新待办。
+  - `POST /coldroom/todos/{id}/confirm` 表示站点确认已通过线下方式（电话/短信/邮件，本服务不连接）发出告知：写一条不可变 `notification_confirmations` 记录（含类型、确认人、时间），待办置 `confirmed`，并再次对账生成后继待办（例如确认更正后当前仍命中 → 新召回待办）。
+  - **重送已确认编号**：同一 todo id 重复确认直接返回**首次确认时冻结的响应**（含原确认 id/时间），即使之后又发生了更正；确认记录与交货回执都落 SQLite，重启后继续办理。
+- **操作顺序**：所有写都是单个 `BEGIN IMMEDIATE` 事务（SQLite 串行化），对账、事件、幂等记录与业务行一起提交；GET 用一致读快照。交错的召回/更正/交货在查询里只可能看到某个完整操作之后的状态，`GET /coldroom/events` 给出 `coldroom_*` 逻辑事件流。
+
+### 接口一览（规范前缀 `/coldroom`，多数资源另有顶层别名）
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/stations` | 沿用既有站点登记（冷房 `cold_room:true`） |
+| POST/GET | `/coldroom/batches`（别名 `/supply-batches`、`/batches`） | 登记/列出来货供货批次 |
+| POST | `/coldroom/inbound`（别名 `/coldroom/receipts`、`/inbound`） | 收货登记：`{op_id?, site, batch, seal, weight}` |
+| GET | `/coldroom/parcels`（别名 `/parcels`） | 包裹列表，过滤 `site/status/kind/seal/batch/sealed` |
+| GET | `/coldroom/parcels/{seal}` | 包裹详情（当前来源批次、命中召回、相关分装单、来源边） |
+| GET | `/coldroom/parcels/{seal}/chain` | 可核对来源链：递归边 `{slip, revision, from_seal, to_seal, weight}` + 叶子批次 |
+| POST | `/coldroom/repacks`（别名 `/repacks`） | 提交完整分装单（见下） |
+| GET | `/coldroom/repacks`、`/coldroom/repacks/{code}` | 分装单当前矩阵与全部修订历史 |
+| POST | `/coldroom/repacks/{code}/corrections`（别名 `.../correct`） | 按完整分装单更正（保封签、保总重，revision+1） |
+| POST/GET | `/coldroom/recalls`（别名 `/recalls`） | 发起具名召回 / 召回列表 |
+| GET | `/coldroom/recalls/{code}` | 该召回当前涉及的**在库封签**、**已交货回执**（均带来源链）与 open 待办 |
+| POST | `/coldroom/recalls/{code}/lift` | 解除召回 `{op_id?, by?, note?}` |
+| POST/GET | `/coldroom/deliveries`（别名 `/deliveries`） | 整包交货 `{op_id?, seal, customer, receipt, site?}` / 回执列表（可按 `customer/receipt/seal/recall` 过滤） |
+| GET | `/coldroom/deliveries/{receipt}` | 原交货回执 + 包裹当前来源 + 每起召回的命中/最近告知/待办状态 |
+| GET | `/coldroom/todos`（别名 `/notification-todos`、`/coldroom/notification-todos`、`/todos`） | 待办列表，过滤 `status/kind/recall/receipt` |
+| GET | `/coldroom/todos/{id}`（同样有 `/notification-todos/...` 别名） | 单张待办（id 或 `TODO-000001` 编号均可） |
+| POST | `/coldroom/todos/{id}/confirm` | 确认待办已发出 `{confirmed_by?, note?}`；已确认重放原结果，已失效返回 409 |
+| GET | `/coldroom/confirmations`（别名 `/notification-confirmations`） | 发送确认记录（可查、重启保留） |
+| GET | `/coldroom/events?limit=200` | 冷房业务逻辑事件流 |
+
+错误仍统一为 `{"error": {"code", "message", "details"}}`。新业务常见错误码：`missing_field` / `invalid_field`（400）、`not_found`（404）、`seal_exists` / `slip_exists` / `recall_exists` / `receipt_exists` / `op_id_conflict`（409）、`weight_mismatch` / `duplicate_allocation` / `unknown_input` / `empty_output` / `duplicate_input` / `duplicate_output` / `mixed_sites` / `slip_seals_mismatch` / `parcel_not_in_stock` / `parcel_used_in_repack` / `parcel_already_delivered` / `parcel_sealed` / `recall_not_active` / `todo_invalidated`（409）。
+
+### 分装单请求体
+
+嵌套矩阵（推荐）：
+
+```json
+{
+  "op_id": "rp-1",
+  "code": "SLIP-1",
+  "site": "COLD",
+  "inputs": ["SEAL-A", "SEAL-C"],
+  "outputs": [
+    {"seal": "PKG-X", "allocations": [
+      {"input": "SEAL-A", "weight": 60},
+      {"input": "SEAL-C", "weight": 40}]},
+    {"seal": "PKG-Y", "allocations": [
+      {"input": "SEAL-A", "weight": 40},
+      {"input": "SEAL-C", "weight": 40}]}
+  ]
+}
+```
+
+也接受扁平矩阵 `{"lines": [{"output": "PKG-X", "input": "SEAL-A", "weight": 60}, ...]}` 与常见别名字段（`station`/`batch_code`/`seal_code`/`lines` 等）。更正请求体去掉路径已有的 `code` 即可，矩阵必须是覆盖原封签集合的完整新矩阵。
+
+### 通知对账示例（串写更正）
+
+```text
+收货 A=批次B(100)、C=批次OK(100)
+SLIP-1 rev1（串写）：PKG-ALPHA←C100，PKG-BETA←A100
+交货 ALPHA→Green Market/RCPT-ALPHA-001；BETA→River Shop/RCPT-BETA-001
+召回 RCL-1 批次B
+  → 仅 (RCL-1, RCPT-BETA-001) 生成 recall 待办 TODO-000001
+确认 TODO-000001（recall 告知已发）
+更正 SLIP-1 rev2：PKG-ALPHA←A100，PKG-BETA←C100（封签与各 100 总重不变）
+  → (RCL-1, RCPT-ALPHA-001) 新 recall 待办（新编号）
+  → (RCL-1, RCPT-BETA-001) 因最后告知是 recall 而当前不命中 → correction 待办
+确认 correction 待办 → 客户告知链闭环；旧 TODO-000001 重放仍返回原召回确认
+```
+
+### 并发与持久化
+
+- 收货、分装、更正、召回、解除、交货都是单 SQLite 立即事务；待办对账在同一事务内完成。`tests/test_coldroom.py` 用 8 个并发交货同一包裹、6 个并发分装同一输入组验证只有一个成功、库存不被重复占用。
+- 带 `op_id` 的写操作复用 `operations` 幂等表（同号同内容回放首次响应，同号改内容 409，校验失败不消耗 op_id）；待办确认以 todo id 自身幂等并冻结首次响应。
+- 所有表在同一个 SQLite 文件（WAL），重启后封签、分装修订与来源链、召回、回执、待办、确认记录全部可查；`TestRestartPersistence` 与 `seed_coldroom_demo.py` 的重启/重跑均验证这一点。
+
+
 ## 代码结构
 
 - `coldchain/timeutil.py`：左闭右开区间运算
@@ -204,5 +313,7 @@ python3 -I run_tests.py http     # 端到端 HTTP
 - `coldchain/service.py`：业务编排与输入校验
 - `coldchain/transfer.py`：应急转运（站点/班次/接单/停接/装车/到站/改派，写操作幂等）
 - `coldchain/planner.py`：纯函数路线规划（同站接续、温区、等待上限、箱位）
+- `coldchain/coldroom.py`：冷房分装（批次/封签/矩阵守恒/修订更正/来源链）、具名召回与封存拦截、整包交货回执、(召回×回执) 告知待办状态机与确认幂等
 - `coldchain/server.py` / `runner.py`：HTTP 路由
-- `tests/`：`test_engine.py`、`test_offsets.py`（纯引擎）、`test_planner.py`（纯规划）、`test_http.py`（端到端 + 重启）、`test_transfer.py`（应急转运端到端）
+- `tests/`：`test_engine.py`、`test_offsets.py`（纯引擎）、`test_planner.py`（纯规划）、`test_http.py`（端到端 + 重启）、`test_transfer.py`（应急转运端到端）、`test_coldroom.py`（冷房分装/召回/告知端到端，含交错顺序、旧编号失效、确认重放、重启与并发）
+- `seed_demo.py` / `seed_transfer_demo.py` / `seed_coldroom_demo.py`：三个可重复跑的演示种子（幂等）

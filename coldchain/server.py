@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 from . import db as dbm
-from . import service, transfer
+from . import service, transfer, coldroom
 from .errors import ApiError
 
 ROUTES = []
@@ -234,6 +234,177 @@ def post_load_box(conn, params):
 @route("POST", "/rescue-orders/(?P<code>[^/]+)/boxes/(?P<box>[^/]+)/arrive")
 def post_arrive_box(conn, params):
     return transfer.report_arrival(conn, params.code, params.box, params.body)
+
+
+# -- cold room repacking / recalls / deliveries / notice todos ---------------
+#
+# The canonical namespace is ``/coldroom/...``; the extra top-level and
+# ``/notification-todos`` patterns are aliases for the same handlers.
+
+@route("POST", "/coldroom/batches")
+@route("POST", "/supply-batches")
+@route("POST", "/batches")
+def post_coldroom_batch(conn, params):
+    return coldroom.register_batch(conn, params.body)
+
+
+@route("GET", "/coldroom/batches")
+@route("GET", "/supply-batches")
+@route("GET", "/batches")
+def get_coldroom_batches(conn, params):
+    return 200, coldroom.list_batches(conn)
+
+
+@route("POST", "/coldroom/inbound")
+@route("POST", "/coldroom/receipts")
+@route("POST", "/inbound")
+def post_coldroom_inbound(conn, params):
+    return coldroom.register_inbound(conn, params.body)
+
+
+@route("GET", "/coldroom/parcels")
+@route("GET", "/parcels")
+def get_coldroom_parcels(conn, params):
+    return 200, coldroom.list_parcels(conn, params.query)
+
+
+@route("GET", "/coldroom/parcels/(?P<code>[^/]+)")
+@route("GET", "/parcels/(?P<code>[^/]+)")
+def get_coldroom_parcel(conn, params):
+    return 200, coldroom.get_parcel(conn, params.code)
+
+
+@route("GET", "/coldroom/parcels/(?P<code>[^/]+)/chain")
+@route("GET", "/parcels/(?P<code>[^/]+)/chain")
+def get_coldroom_parcel_chain(conn, params):
+    return 200, coldroom.get_parcel_chain(conn, params.code)
+
+
+@route("POST", "/coldroom/repacks")
+@route("POST", "/repacks")
+def post_coldroom_repack(conn, params):
+    return coldroom.create_repack(conn, params.body)
+
+
+@route("GET", "/coldroom/repacks")
+@route("GET", "/repacks")
+def get_coldroom_repacks(conn, params):
+    return 200, coldroom.list_repacks(conn)
+
+
+@route("GET", "/coldroom/repacks/(?P<code>[^/]+)")
+@route("GET", "/repacks/(?P<code>[^/]+)")
+def get_coldroom_repack(conn, params):
+    return 200, coldroom.get_repack(conn, params.code)
+
+
+@route("POST", "/coldroom/repacks/(?P<code>[^/]+)/corrections")
+@route("POST", "/repacks/(?P<code>[^/]+)/corrections")
+@route("POST", "/coldroom/repacks/(?P<code>[^/]+)/correct")
+@route("POST", "/repacks/(?P<code>[^/]+)/correct")
+def post_coldroom_repack_correction(conn, params):
+    return coldroom.correct_repack(conn, params.code, params.body)
+
+
+@route("POST", "/coldroom/recalls")
+@route("POST", "/recalls")
+def post_coldroom_recall(conn, params):
+    return coldroom.create_recall(conn, params.body)
+
+
+@route("GET", "/coldroom/recalls")
+@route("GET", "/recalls")
+def get_coldroom_recalls(conn, params):
+    return 200, coldroom.list_recalls(conn)
+
+
+@route("GET", "/coldroom/recalls/(?P<code>[^/]+)")
+@route("GET", "/recalls/(?P<code>[^/]+)")
+def get_coldroom_recall(conn, params):
+    return 200, coldroom.get_recall(conn, params.code)
+
+
+@route("POST", "/coldroom/recalls/(?P<code>[^/]+)/lift")
+@route("POST", "/recalls/(?P<code>[^/]+)/lift")
+def post_coldroom_recall_lift(conn, params):
+    return coldroom.lift_recall(conn, params.code, params.body)
+
+
+@route("POST", "/coldroom/deliveries")
+@route("POST", "/deliveries")
+def post_coldroom_delivery(conn, params):
+    return coldroom.create_delivery(conn, params.body)
+
+
+@route("GET", "/coldroom/deliveries")
+@route("GET", "/deliveries")
+def get_coldroom_deliveries(conn, params):
+    return 200, coldroom.list_deliveries(conn, params.query)
+
+
+@route("GET", "/coldroom/deliveries/(?P<code>[^/]+)")
+@route("GET", "/deliveries/(?P<code>[^/]+)")
+def get_coldroom_delivery(conn, params):
+    return 200, coldroom.get_delivery(conn, params.code)
+
+
+@route("GET", "/coldroom/todos")
+@route("GET", "/notification-todos")
+@route("GET", "/coldroom/notification-todos")
+@route("GET", "/todos")
+@route("GET", "/coldroom/notifications")
+@route("GET", "/notifications")
+def get_coldroom_todos(conn, params):
+    return 200, coldroom.list_todos(conn, params.query)
+
+
+@route("GET", "/coldroom/todos/(?P<id>[^/]+)")
+@route("GET", "/notification-todos/(?P<id>[^/]+)")
+@route("GET", "/coldroom/notification-todos/(?P<id>[^/]+)")
+@route("GET", "/todos/(?P<id>[^/]+)")
+@route("GET", "/coldroom/notifications/(?P<id>[^/]+)")
+@route("GET", "/notifications/(?P<id>[^/]+)")
+def get_coldroom_todo(conn, params):
+    return 200, coldroom.get_todo(conn, params.id)
+
+
+@route("POST", "/coldroom/todos/(?P<id>[^/]+)/confirm")
+@route("POST", "/notification-todos/(?P<id>[^/]+)/confirm")
+@route("POST", "/coldroom/notification-todos/(?P<id>[^/]+)/confirm")
+@route("POST", "/todos/(?P<id>[^/]+)/confirm")
+@route("POST", "/coldroom/notifications/(?P<id>[^/]+)/confirm")
+@route("POST", "/notifications/(?P<id>[^/]+)/confirm")
+# REST-ish shorthand: confirming the todo resource itself.
+@route("POST", "/coldroom/todos/(?P<id>[^/]+)")
+@route("POST", "/notification-todos/(?P<id>[^/]+)")
+@route("POST", "/coldroom/notification-todos/(?P<id>[^/]+)")
+@route("POST", "/todos/(?P<id>[^/]+)")
+def post_coldroom_todo_confirm(conn, params):
+    return coldroom.confirm_todo(conn, params.id, params.body)
+
+
+@route("GET", "/coldroom/confirmations")
+@route("GET", "/notification-confirmations")
+@route("GET", "/coldroom/notification-records")
+def get_coldroom_confirmations(conn, params):
+    return 200, coldroom.list_confirmations(conn)
+
+
+@route("GET", "/coldroom/events")
+def get_coldroom_events(conn, params):
+    return 200, coldroom.coldroom_events(conn, params.query)
+
+
+# Hyphenated prefix alias: every canonical /coldroom/... route is also served
+# under /cold-room/... with the same handler and path parameters.
+for _method, _regex, _func in list(ROUTES):
+    _pattern = _regex.pattern
+    if _pattern.startswith("^/coldroom/"):
+        ROUTES.append((
+            _method,
+            re.compile("^/cold-room/" + _pattern[len("^/coldroom/"):]),
+            _func,
+        ))
 
 
 class Params:

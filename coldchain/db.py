@@ -266,6 +266,148 @@ CREATE TABLE IF NOT EXISTS transfer_legs (
 CREATE INDEX IF NOT EXISTS idx_legs_trip_status ON transfer_legs(trip_id, status);
 CREATE INDEX IF NOT EXISTS idx_legs_box ON transfer_legs(rescue_order_box_id, seq);
 
+-- --------------------------------------------------------------------------
+-- cold room repacking: supply batches, sealed parcels, repack slips,
+-- batch recalls, whole-parcel deliveries and customer notice todos
+-- --------------------------------------------------------------------------
+
+-- A supply batch (供货批次) identified by the supplier's batch code.
+CREATE TABLE IF NOT EXISTS supply_batches (
+    id         INTEGER PRIMARY KEY,
+    code       TEXT NOT NULL UNIQUE,
+    supplier   TEXT,
+    created_at INTEGER NOT NULL
+);
+
+-- One independently sealed parcel (一个封签包裹).  ``received`` parcels are the
+-- goods registered at inbound; ``output`` parcels are born from a repack slip.
+-- status: in_stock -> consumed (used as repack input) | delivered (whole parcel
+-- handed to a customer).  A parcel carries the union of its source batches,
+-- recomputed live from the current revision of every slip in its ancestry.
+CREATE TABLE IF NOT EXISTS parcels (
+    id              INTEGER PRIMARY KEY,
+    seal            TEXT NOT NULL UNIQUE,
+    site_id         INTEGER NOT NULL REFERENCES stations(id),
+    kind            TEXT NOT NULL DEFAULT 'received',
+    weight          INTEGER NOT NULL CHECK (weight > 0),
+    status          TEXT NOT NULL DEFAULT 'in_stock',
+    origin_batch_id INTEGER REFERENCES supply_batches(id),
+    created_at      INTEGER NOT NULL,
+    consumed_at     INTEGER,
+    delivered_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_parcels_site_status ON parcels(site_id, status);
+CREATE INDEX IF NOT EXISTS idx_parcels_status ON parcels(status);
+CREATE INDEX IF NOT EXISTS idx_parcels_origin_batch ON parcels(origin_batch_id);
+
+-- A repack slip (分装单).  Corrections keep the same code and seals and add a
+-- new revision; the allocation rows of ``current_revision`` are the live
+-- matrix while every older revision remains for the auditable source chain.
+CREATE TABLE IF NOT EXISTS repack_slips (
+    id               INTEGER PRIMARY KEY,
+    code             TEXT NOT NULL UNIQUE,
+    site_id          INTEGER NOT NULL REFERENCES stations(id),
+    current_revision INTEGER NOT NULL DEFAULT 1,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repack_revisions (
+    id         INTEGER PRIMARY KEY,
+    slip_id    INTEGER NOT NULL REFERENCES repack_slips(id),
+    revision   INTEGER NOT NULL,
+    op_id      TEXT,
+    note       TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE (slip_id, revision)
+);
+
+-- One positive-weight edge of one slip revision: ``output`` takes ``weight``
+-- from ``input``.  Only positive edges are stored; a missing pair is weight 0.
+CREATE TABLE IF NOT EXISTS repack_allocations (
+    id               INTEGER PRIMARY KEY,
+    slip_id          INTEGER NOT NULL REFERENCES repack_slips(id),
+    revision         INTEGER NOT NULL,
+    input_parcel_id  INTEGER NOT NULL REFERENCES parcels(id),
+    output_parcel_id INTEGER NOT NULL REFERENCES parcels(id),
+    weight           INTEGER NOT NULL CHECK (weight > 0),
+    created_at       INTEGER NOT NULL,
+    UNIQUE (slip_id, revision, input_parcel_id, output_parcel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_alloc_slip_rev
+    ON repack_allocations(slip_id, revision);
+CREATE INDEX IF NOT EXISTS idx_alloc_output ON repack_allocations(output_parcel_id);
+CREATE INDEX IF NOT EXISTS idx_alloc_input ON repack_allocations(input_parcel_id);
+
+-- A named batch recall (具名召回) initiated by the duty officer.  status is
+-- active -> lifted; lifting never deletes the record (notification history
+-- must still be explainable).
+CREATE TABLE IF NOT EXISTS recalls (
+    id         INTEGER PRIMARY KEY,
+    code       TEXT NOT NULL UNIQUE,
+    batch_id   INTEGER NOT NULL REFERENCES supply_batches(id),
+    reason     TEXT,
+    status     TEXT NOT NULL DEFAULT 'active',
+    op_id      TEXT,
+    issued_by  TEXT,
+    created_at INTEGER NOT NULL,
+    lifted_at  INTEGER,
+    lift_op_id TEXT,
+    lift_note  TEXT,
+    lifted_by  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_recalls_batch_status ON recalls(batch_id, status);
+
+-- A whole-parcel delivery with the customer and the unique receipt number.
+-- parcel_id is unique: a parcel can be delivered at most once.
+CREATE TABLE IF NOT EXISTS deliveries (
+    id         INTEGER PRIMARY KEY,
+    receipt    TEXT NOT NULL UNIQUE,
+    parcel_id  INTEGER NOT NULL UNIQUE REFERENCES parcels(id),
+    site_id    INTEGER NOT NULL REFERENCES stations(id),
+    customer   TEXT NOT NULL,
+    op_id      TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_customer ON deliveries(customer);
+
+-- Materialised notification todo for one (recall, delivery receipt) pair.
+-- Exactly the currently required todo (if any) is open; superseded needs are
+-- marked invalidated and a later recurrence gets a NEW row/id so an old id can
+-- never confirm a new todo.  A confirmed row freezes its original reply.
+CREATE TABLE IF NOT EXISTS notification_todos (
+    id                INTEGER PRIMARY KEY,
+    code              TEXT NOT NULL UNIQUE,
+    recall_id         INTEGER NOT NULL REFERENCES recalls(id),
+    delivery_id       INTEGER NOT NULL REFERENCES deliveries(id),
+    kind              TEXT NOT NULL,  -- recall | correction
+    status            TEXT NOT NULL DEFAULT 'open',  -- open|confirmed|invalidated
+    created_at        INTEGER NOT NULL,
+    invalidated_at    INTEGER,
+    invalidate_reason TEXT,
+    confirmed_at      INTEGER,
+    confirmed_by      TEXT,
+    confirmation_id   INTEGER,
+    response_json     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_todos_pair ON notification_todos(recall_id, delivery_id);
+CREATE INDEX IF NOT EXISTS idx_todos_status ON notification_todos(status);
+
+-- Immutable record of a notice the site confirmed as sent (no SMS/email here).
+CREATE TABLE IF NOT EXISTS notification_confirmations (
+    id           INTEGER PRIMARY KEY,
+    todo_id      INTEGER NOT NULL REFERENCES notification_todos(id),
+    recall_id    INTEGER NOT NULL REFERENCES recalls(id),
+    delivery_id INTEGER NOT NULL REFERENCES deliveries(id),
+    kind         TEXT NOT NULL,  -- recall | correction: what the customer was told
+    confirmed_by TEXT,
+    note         TEXT,
+    confirmed_at INTEGER NOT NULL,
+    response_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_confirmations_pair
+    ON notification_confirmations(recall_id, delivery_id, id);
+
 -- Caller-supplied operation ids for idempotent writes (survive restart).
 CREATE TABLE IF NOT EXISTS operations (
     op_id        TEXT PRIMARY KEY,
