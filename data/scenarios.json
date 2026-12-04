@@ -1,0 +1,35 @@
+{
+  "claim": {
+    "input": {
+      "hot_from": 2
+    },
+    "suffix": "claim"
+  },
+  "coverage-gap": {
+    "input": {
+      "doc_valid_from": 1767225900,
+      "hot_from": 2
+    },
+    "suffix": "coveragegap"
+  },
+  "exempt": {
+    "input": {},
+    "suffix": "exempt"
+  },
+  "no-witness": {
+    "input": {
+      "hot_from": 2,
+      "witnessed": false
+    },
+    "suffix": "nowitness"
+  },
+  "partial-cover": {
+    "input": {
+      "doc_boxes": [
+        1
+      ],
+      "hot_from": 2
+    },
+    "suffix": "partialcover"
+  }
+}

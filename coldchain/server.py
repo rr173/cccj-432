@@ -1,0 +1,280 @@
+"""HTTP API for the cold-chain exemption and reconciliation service.
+
+Standard library only: ``ThreadingHTTPServer`` over SQLite.  Each request gets
+its own connection; writes are serialised by SQLite's immediate transactions.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+from . import db as dbm
+from . import service
+from .errors import ApiError
+
+ROUTES = []
+
+
+def route(method: str, pattern: str):
+    regex = re.compile("^" + pattern + "$")
+
+    def decorator(func):
+        ROUTES.append((method, regex, func))
+        return func
+
+    return decorator
+
+
+@route("GET", "/health")
+def health(conn, params):
+    return 200, {"status": "ok", "clock": dbm.current_clock(conn)}
+
+
+@route("POST", "/transport-orders")
+def post_order(conn, params):
+    return 201, service.create_order(conn, params.body)
+
+
+@route("GET", "/transport-orders")
+def get_orders(conn, params):
+    return 200, {"items": service.list_orders(conn)}
+
+
+@route("POST", "/consignments")
+def post_consignment(conn, params):
+    return 201, service.create_consignment(conn, params.body)
+
+
+@route("GET", "/consignments")
+def get_consignments(conn, params):
+    return 200, {"items": service.list_consignments(conn)}
+
+
+@route("GET", "/consignments/(?P<code>[^/]+)")
+def get_consignment(conn, params):
+    return 200, service.consignment_view(conn, params.code)
+
+
+@route("POST", "/boxes")
+def post_box(conn, params):
+    return 201, service.create_box(conn, params.body)
+
+
+@route("POST", "/instruments")
+def post_instrument(conn, params):
+    return 201, service.create_instrument(conn, params.body)
+
+
+@route("GET", "/instruments")
+def get_instruments(conn, params):
+    return 200, {"items": service.list_instruments(conn)}
+
+
+@route("GET", "/instruments/(?P<code>[^/]+)")
+def get_instrument(conn, params):
+    return 200, service.instrument_view(conn, params.code)
+
+
+@route("POST", "/instruments/(?P<code>[^/]+)/readings")
+def post_readings(conn, params):
+    return 201, service.add_readings(conn, params.code, params.body)
+
+
+@route("POST", "/instruments/(?P<code>[^/]+)/calibrations")
+def post_calibration(conn, params):
+    return 201, service.add_calibration(conn, params.code, params.body)
+
+
+@route("POST", "/consignments/(?P<code>[^/]+)/boxes")
+def post_consignment_boxes(conn, params):
+    return 200, service.assign_boxes(conn, params.code, params.body)
+
+
+@route("POST", "/consignments/(?P<code>[^/]+)/handovers")
+def post_handover(conn, params):
+    return 201, service.add_handover(conn, params.code, params.body)
+
+
+@route("POST", "/handovers/(?P<id>[^/]+)/witness")
+def post_witness(conn, params):
+    return 200, service.witness_handover(conn, params.id, params.body)
+
+
+@route("POST", "/consignments/(?P<code>[^/]+)/coverage-documents")
+def post_coverage_document(conn, params):
+    return 201, service.add_coverage_document(conn, params.code, params.body)
+
+
+@route("POST", "/consignments/(?P<code>[^/]+)/verdicts")
+def post_verdict(conn, params):
+    return 201, service.derive_verdict(conn, params.code)
+
+
+@route("GET", "/consignments/(?P<code>[^/]+)/verdicts")
+def get_consignment_verdicts(conn, params):
+    return 200, {"items": service.list_verdicts(conn, params.code)}
+
+
+@route("GET", "/consignments/(?P<code>[^/]+)/audit")
+def get_audit(conn, params):
+    return 200, service.consignment_audit(conn, params.code)
+
+
+@route("GET", "/verdicts")
+def get_verdicts(conn, params):
+    return 200, {"items": service.list_verdicts(conn)}
+
+
+@route("GET", "/verdicts/(?P<id>[^/]+)")
+def get_verdict(conn, params):
+    return 200, service.verdict_view(conn, params.id)
+
+
+@route("POST", "/verdicts/(?P<id>[^/]+)/approvals")
+def post_approval(conn, params):
+    return 200, service.approve_verdict(conn, params.id, params.body)
+
+
+@route("POST", "/consignments/(?P<code>[^/]+)/reconciliation-lines")
+def post_line(conn, params):
+    return 201, service.create_reconciliation_line(conn, params.code, params.body)
+
+
+@route("GET", "/reconciliation-lines")
+def get_lines(conn, params):
+    return 200, {"items": service.list_lines(conn, params.query.get("status"))}
+
+
+@route("GET", "/reconciliation-lines/(?P<id>[^/]+)")
+def get_line(conn, params):
+    return 200, service.line_view(conn, params.id)
+
+
+@route("POST", "/reconciliation-lines/(?P<id>[^/]+)/close")
+def post_close(conn, params):
+    return 200, service.close_reconciliation_line(conn, params.id, params.body)
+
+
+@route("POST", "/reconciliation-lines/(?P<id>[^/]+)/difference-review")
+def post_diff_review(conn, params):
+    return 200, service.review_difference(conn, params.id, params.body)
+
+
+class Params:
+    def __init__(self, body, query, **path):
+        self.body = body
+        self.query = query
+        self.path = path
+        for key, value in path.items():
+            setattr(self, key, value)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ColdChain/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # keep the console quiet in tests
+        if self.server.verbose:
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError("invalid_json", "request body is not valid JSON", 400) from exc
+
+    def _dispatch(self, method):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = {}
+        for part in parsed.query.split("&"):
+            if not part:
+                continue
+            key, _, value = part.partition("=")
+            query[unquote(key)] = unquote(value)
+        try:
+            body = self._read_body() if method in ("POST", "PUT", "PATCH") else {}
+        except ApiError as exc:
+            return self._send(exc.status, {"error": exc.as_dict()})
+        for route_method, regex, func in ROUTES:
+            if route_method != method:
+                continue
+            match = regex.match(path)
+            if not match:
+                continue
+            conn = dbm.connect(self.server.db_path)
+            try:
+                params = Params(body, query, **{
+                    key: unquote(value) for key, value in match.groupdict().items()
+                })
+                status, payload = func(conn, params)
+                return self._send(status, payload)
+            except ApiError as exc:
+                return self._send(exc.status, {"error": exc.as_dict()})
+            except dbm.sqlite3.IntegrityError as exc:
+                return self._send(409, {"error": {"code": "conflict",
+                                                  "message": str(exc)}})
+            except Exception as exc:  # pragma: no cover - defensive
+                if self.server.verbose:
+                    import traceback
+                    traceback.print_exc()
+                return self._send(500, {"error": {"code": "internal_error",
+                                                  "message": str(exc)}})
+            finally:
+                conn.close()
+        return self._send(404, {"error": {"code": "not_found",
+                                          "message": f"no route for {method} {path}"}})
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+
+def make_server(db_path: str, host: str = "127.0.0.1", port: int = 8080,
+                verbose: bool = False) -> ThreadingHTTPServer:
+    dbm.init_db(db_path)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.db_path = db_path
+    server.verbose = verbose
+    return server
+
+
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description="Cold-chain exemption service")
+    parser.add_argument("--db", default="data/coldchain.sqlite3",
+                        help="SQLite database path")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    server = make_server(args.db, args.host, args.port, args.verbose)
+    print(f"listening on http://{args.host}:{args.port} (db: {args.db})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,362 @@
+"""SQLite persistence, logical clock and evidence invalidation.
+
+Everything (evidence and verdicts) lives in SQLite, so a process restart does
+not lose state.  Timestamps assigned by the service come from a persisted
+monotonic logical clock; business/device timestamps supplied by callers are
+kept verbatim.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from typing import Optional
+
+from .errors import ApiError
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transport_orders (
+    id         INTEGER PRIMARY KEY,
+    code       TEXT NOT NULL UNIQUE,
+    vehicle    TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS consignments (
+    id                       INTEGER PRIMARY KEY,
+    code                     TEXT NOT NULL UNIQUE,
+    transport_order_id       INTEGER NOT NULL REFERENCES transport_orders(id),
+    shipper                  TEXT NOT NULL,
+    consignee                TEXT NOT NULL,
+    declared_value_cents     INTEGER NOT NULL DEFAULT 0,
+    over_temp_threshold_secs INTEGER NOT NULL,
+    created_at               INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS boxes (
+    id                 INTEGER PRIMARY KEY,
+    code               TEXT NOT NULL UNIQUE,
+    transport_order_id INTEGER NOT NULL REFERENCES transport_orders(id),
+    created_at         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS instruments (
+    id              INTEGER PRIMARY KEY,
+    code            TEXT NOT NULL UNIQUE,
+    max_gap_seconds INTEGER NOT NULL DEFAULT 120,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS box_assignments (
+    id             INTEGER PRIMARY KEY,
+    box_id         INTEGER NOT NULL REFERENCES boxes(id),
+    consignment_id INTEGER NOT NULL REFERENCES consignments(id),
+    boarded_at     INTEGER NOT NULL,
+    alighted_at    INTEGER NOT NULL,
+    temp_min_c     REAL NOT NULL,
+    temp_max_c     REAL NOT NULL,
+    instrument_id  INTEGER REFERENCES instruments(id),
+    recorded_at    INTEGER NOT NULL,
+    CHECK (alighted_at > boarded_at)
+);
+
+CREATE TABLE IF NOT EXISTS readings (
+    id            INTEGER PRIMARY KEY,
+    instrument_id INTEGER NOT NULL REFERENCES instruments(id),
+    device_time   INTEGER NOT NULL,
+    celsius       REAL NOT NULL,
+    recorded_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_readings_instrument_time
+    ON readings(instrument_id, device_time);
+
+CREATE TABLE IF NOT EXISTS calibrations (
+    id                  INTEGER PRIMARY KEY,
+    instrument_id       INTEGER NOT NULL REFERENCES instruments(id),
+    device_from         INTEGER NOT NULL,
+    device_to           INTEGER NOT NULL,
+    offset_seconds      INTEGER NOT NULL,
+    error_bound_seconds INTEGER NOT NULL,
+    revision            INTEGER NOT NULL DEFAULT 1,
+    status              TEXT NOT NULL DEFAULT 'active',
+    superseded_at       INTEGER,
+    note                TEXT,
+    recorded_at         INTEGER NOT NULL,
+    CHECK (device_to > device_from),
+    CHECK (error_bound_seconds >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_calibrations_instrument
+    ON calibrations(instrument_id, device_from);
+
+CREATE TABLE IF NOT EXISTS handovers (
+    id             INTEGER PRIMARY KEY,
+    consignment_id INTEGER NOT NULL REFERENCES consignments(id),
+    from_box_id    INTEGER NOT NULL REFERENCES boxes(id),
+    to_box_id      INTEGER NOT NULL REFERENCES boxes(id),
+    occurred_at    INTEGER NOT NULL,
+    station        TEXT NOT NULL,
+    witness        TEXT NOT NULL DEFAULT '',
+    reported_at    INTEGER NOT NULL,
+    recorded_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coverage_documents (
+    id                 INTEGER PRIMARY KEY,
+    consignment_id     INTEGER NOT NULL REFERENCES consignments(id),
+    document_no        TEXT NOT NULL,
+    revision           INTEGER NOT NULL DEFAULT 1,
+    issuer             TEXT,
+    valid_from         INTEGER NOT NULL,
+    valid_to           INTEGER NOT NULL,
+    all_boxes          INTEGER NOT NULL DEFAULT 0,
+    status             TEXT NOT NULL DEFAULT 'active',
+    superseded_at      INTEGER,
+    recorded_at        INTEGER NOT NULL,
+    UNIQUE (consignment_id, document_no, revision),
+    CHECK (valid_to > valid_from)
+);
+
+CREATE TABLE IF NOT EXISTS coverage_scopes (
+    document_id INTEGER NOT NULL REFERENCES coverage_documents(id),
+    box_id      INTEGER NOT NULL REFERENCES boxes(id),
+    PRIMARY KEY (document_id, box_id)
+);
+
+CREATE TABLE IF NOT EXISTS evidence_versions (
+    consignment_id INTEGER PRIMARY KEY REFERENCES consignments(id),
+    version        INTEGER NOT NULL DEFAULT 0,
+    updated_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS verdicts (
+    id               INTEGER PRIMARY KEY,
+    consignment_id   INTEGER NOT NULL REFERENCES consignments(id),
+    outcome          TEXT NOT NULL,
+    reasons_json     TEXT NOT NULL,
+    details_json     TEXT NOT NULL,
+    evidence_version INTEGER NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'draft',
+    created_at       INTEGER NOT NULL,
+    decided_at       INTEGER,
+    invalidated_at   INTEGER,
+    invalidated_note TEXT,
+    superseded_by    INTEGER REFERENCES verdicts(id)
+);
+CREATE INDEX IF NOT EXISTS idx_verdicts_consignment
+    ON verdicts(consignment_id, created_at);
+
+CREATE TABLE IF NOT EXISTS verdict_approvals (
+    id          INTEGER PRIMARY KEY,
+    verdict_id  INTEGER NOT NULL REFERENCES verdicts(id),
+    party_role  TEXT NOT NULL,
+    signer      TEXT,
+    approved_at INTEGER NOT NULL,
+    UNIQUE (verdict_id, party_role)
+);
+
+CREATE TABLE IF NOT EXISTS reconciliation_lines (
+    id                   INTEGER PRIMARY KEY,
+    consignment_id       INTEGER NOT NULL REFERENCES consignments(id),
+    amount_cents         INTEGER NOT NULL DEFAULT 0,
+    status               TEXT NOT NULL DEFAULT 'open',
+    verdict_id           INTEGER REFERENCES verdicts(id),
+    verdict_outcome      TEXT,
+    created_at           INTEGER NOT NULL,
+    closed_at            INTEGER,
+    closed_verdict_id    INTEGER REFERENCES verdicts(id),
+    closed_verdict_outcome TEXT,
+    needs_diff_review    INTEGER NOT NULL DEFAULT 0,
+    diff_review_note     TEXT,
+    diff_reviewed_at     INTEGER,
+    diff_reviewed_by     TEXT,
+    reviewed_amount_cents INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_recon_consignment
+    ON reconciliation_lines(consignment_id, status);
+
+CREATE TABLE IF NOT EXISTS events (
+    id             INTEGER PRIMARY KEY,
+    at             INTEGER NOT NULL,
+    kind           TEXT NOT NULL,
+    consignment_id INTEGER,
+    detail_json    TEXT NOT NULL
+);
+"""
+
+
+def connect(path: str) -> sqlite3.Connection:
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def init_db(path: str) -> None:
+    conn = connect(path)
+    try:
+        conn.executescript(SCHEMA)
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('clock', '1700000000')")
+    finally:
+        conn.close()
+
+
+@contextmanager
+def transaction(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def next_clock(conn) -> int:
+    row = conn.execute("SELECT value FROM meta WHERE key='clock'").fetchone()
+    value = int(row["value"]) + 1
+    conn.execute("UPDATE meta SET value=? WHERE key='clock'", (str(value),))
+    return value
+
+
+def current_clock(conn) -> int:
+    row = conn.execute("SELECT value FROM meta WHERE key='clock'").fetchone()
+    return int(row["value"])
+
+
+def ensure_evidence_row(conn, consignment_id: int, at: int | None = None) -> None:
+    row = conn.execute(
+        "SELECT * FROM evidence_versions WHERE consignment_id=?", (consignment_id,)
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO evidence_versions(consignment_id, version, updated_at) VALUES (?, 0, ?)",
+            (consignment_id, at if at is not None else current_clock(conn)),
+        )
+
+
+def evidence_version(conn, consignment_id: int) -> int:
+    ensure_evidence_row(conn, consignment_id)
+    row = conn.execute(
+        "SELECT version FROM evidence_versions WHERE consignment_id=?", (consignment_id,)
+    ).fetchone()
+    return int(row["version"])
+
+
+def _invalidate_verdicts(conn, consignment_id: int, reason: str, at: int) -> None:
+    rows = conn.execute(
+        "SELECT id, outcome, status FROM verdicts WHERE consignment_id=? "
+        "AND status IN ('approved')",
+        (consignment_id,),
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            "UPDATE verdicts SET status='invalidated', invalidated_at=?, invalidated_note=? "
+            "WHERE id=?",
+            (at, reason, row["id"]),
+        )
+        # Closed lines are frozen and flagged for a difference review.
+        conn.execute(
+            "UPDATE reconciliation_lines SET needs_diff_review=1, diff_review_note=? "
+            "WHERE status='closed' AND closed_verdict_id=? AND needs_diff_review=0",
+            (f"closed with invalidated verdict {row['id']}: {reason}", row["id"]),
+        )
+        # Open lines must not be closed on the expired conclusion any more.
+        conn.execute(
+            "UPDATE reconciliation_lines SET verdict_id=NULL, verdict_outcome=NULL "
+            "WHERE status='open' AND verdict_id=?",
+            (row["id"],),
+        )
+        conn.execute(
+            "INSERT INTO events(at, kind, consignment_id, detail_json) "
+            "VALUES (?, 'verdict_invalidated', ?, ?)",
+            (at, consignment_id,
+             json.dumps({"verdict_id": row["id"], "outcome": row["outcome"],
+                         "reason": reason}, sort_keys=True)),
+        )
+
+    # Drafts that already carry an approval cannot be completed on old evidence.
+    conn.execute(
+        "UPDATE verdicts SET status='invalidated', invalidated_at=?, invalidated_note=? "
+        "WHERE consignment_id=? AND status='draft' AND id IN "
+        "(SELECT DISTINCT verdict_id FROM verdict_approvals)",
+        (at, f"evidence changed before both approvals: {reason}", consignment_id),
+    )
+
+
+def bump_evidence(conn, consignment_id: Optional[int], reason: str) -> int | None:
+    """Record changed evidence, retire accepted verdicts and return new version."""
+    if consignment_id is None:
+        return None
+    at = next_clock(conn)
+    ensure_evidence_row(conn, consignment_id, at)
+    conn.execute(
+        "UPDATE evidence_versions SET version=version+1, updated_at=? WHERE consignment_id=?",
+        (at, consignment_id),
+    )
+    version = evidence_version(conn, consignment_id)
+    conn.execute(
+        "INSERT INTO events(at, kind, consignment_id, detail_json) VALUES (?, 'evidence', ?, ?)",
+        (at, consignment_id, json.dumps({"reason": reason, "version": version},
+                                        sort_keys=True)),
+    )
+    _invalidate_verdicts(conn, consignment_id, reason, at)
+    return version
+
+
+# ---------------------------------------------------------------------------
+# lookup helpers
+# ---------------------------------------------------------------------------
+
+def _require(conn, table: str, code_or_id, kind: str, code_column: str = "code"):
+    row = None
+    if isinstance(code_or_id, int) and not isinstance(code_or_id, bool):
+        row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (code_or_id,)).fetchone()
+    elif isinstance(code_or_id, str) and code_or_id.isdigit():
+        row = conn.execute(f"SELECT * FROM {table} WHERE id=?",
+                           (int(code_or_id),)).fetchone()
+        if row is None:
+            row = conn.execute(f"SELECT * FROM {table} WHERE {code_column}=?",
+                               (code_or_id,)).fetchone()
+    elif isinstance(code_or_id, str):
+        row = conn.execute(f"SELECT * FROM {table} WHERE {code_column}=?",
+                           (code_or_id,)).fetchone()
+    if row is None:
+        raise ApiError("not_found", f"{kind} {code_or_id!r} not found", 404)
+    return row
+
+
+def require_order(conn, code_or_id):
+    return _require(conn, "transport_orders", code_or_id, "transport order")
+
+
+def require_consignment(conn, code_or_id):
+    return _require(conn, "consignments", code_or_id, "consignment")
+
+
+def require_box(conn, code_or_id):
+    return _require(conn, "boxes", code_or_id, "box")
+
+
+def require_instrument(conn, code_or_id):
+    return _require(conn, "instruments", code_or_id, "instrument")
+
+
+def row_to_dict(row) -> Optional[dict]:
+    if row is None:
+        return None
+    return {key: row[key] for key in row.keys()}
