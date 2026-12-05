@@ -417,6 +417,127 @@ CREATE TABLE IF NOT EXISTS operations (
     response_json TEXT NOT NULL,
     created_at   INTEGER NOT NULL
 );
+
+-- --------------------------------------------------------------------------
+-- shelf stocktaking: shelves, shelf stays, stocktake rounds/scans/results
+-- and shortage-loss freezes (independent of batch-recall sealing)
+-- --------------------------------------------------------------------------
+
+-- A shelf (货架) registered for one station.  Shelf codes are globally unique
+-- so a shelf can be addressed without naming its site every time.
+CREATE TABLE IF NOT EXISTS shelves (
+    id         INTEGER PRIMARY KEY,
+    code       TEXT NOT NULL UNIQUE,
+    site_id    INTEGER NOT NULL REFERENCES stations(id),
+    note       TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shelves_site ON shelves(site_id);
+
+-- One continuous on-shelf stay (一次连续在架) of one parcel on one shelf.
+-- A parcel has at most one open stay at a time; ending a stay and starting a
+-- new one (move, off-shelf delivery/consumption then re-rack) opens a new row
+-- so stocktakes can tell a returning parcel from one that never left.
+CREATE TABLE IF NOT EXISTS shelf_stays (
+    id          INTEGER PRIMARY KEY,
+    parcel_id   INTEGER NOT NULL REFERENCES parcels(id),
+    shelf_id    INTEGER NOT NULL REFERENCES shelves(id),
+    started_at  INTEGER NOT NULL,
+    ended_at    INTEGER,
+    end_reason  TEXT,  -- moved | delivered | consumed
+    UNIQUE (parcel_id, started_at)
+);
+CREATE INDEX IF NOT EXISTS idx_stays_parcel ON shelf_stays(parcel_id);
+CREATE INDEX IF NOT EXISTS idx_stays_shelf_time
+    ON shelf_stays(shelf_id, started_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_stays_open_one_per_parcel
+    ON shelf_stays(parcel_id) WHERE ended_at IS NULL;
+
+-- One stocktake round (盘点轮次) for one shelf.  Overlapping independent
+-- rounds for the same shelf are allowed; each keeps its own scans and a
+-- frozen result snapshot taken at closing.
+CREATE TABLE IF NOT EXISTS stocktake_rounds (
+    id           INTEGER PRIMARY KEY,
+    code         TEXT NOT NULL UNIQUE,
+    shelf_id     INTEGER NOT NULL REFERENCES shelves(id),
+    status       TEXT NOT NULL DEFAULT 'open',  -- open | closed
+    opened_at    INTEGER NOT NULL,
+    opened_by    TEXT,
+    closed_at    INTEGER,
+    closed_by    TEXT,
+    verified_count        INTEGER NOT NULL DEFAULT 0,
+    shortage_count        INTEGER NOT NULL DEFAULT 0,
+    recount_count         INTEGER NOT NULL DEFAULT 0,
+    offbook_scan_count    INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rounds_shelf ON stocktake_rounds(shelf_id);
+CREATE INDEX IF NOT EXISTS idx_rounds_status ON stocktake_rounds(status);
+
+-- One accepted physical scan (实扫封签).  The classification is judged against
+-- the book state *at scan acceptance* and stored verbatim: later book changes
+-- never rewrite this row.  Only an on_shelf scan (valid=1) proves the
+-- continuous stay it landed in.
+CREATE TABLE IF NOT EXISTS stocktake_scans (
+    id           INTEGER PRIMARY KEY,
+    round_id     INTEGER NOT NULL REFERENCES stocktake_rounds(id),
+    parcel_id    INTEGER REFERENCES parcels(id),  -- NULL for an unknown seal
+    seal_text    TEXT NOT NULL,
+    scanned_at   INTEGER NOT NULL,
+    scanned_by   TEXT,
+    note         TEXT,
+    source       TEXT NOT NULL DEFAULT 'scan',  -- scan | recover_sighting
+    valid        INTEGER NOT NULL DEFAULT 0,
+    classification TEXT NOT NULL,  -- on_shelf | other_location | unknown_seal
+                                   -- | delivered_or_consumed
+    shelf_code_at_scan  TEXT,
+    snapshot_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scans_round ON stocktake_scans(round_id, id);
+CREATE INDEX IF NOT EXISTS idx_scans_parcel ON stocktake_scans(parcel_id);
+CREATE INDEX IF NOT EXISTS idx_scans_valid
+    ON stocktake_scans(parcel_id, valid, scanned_at);
+
+-- The frozen per-parcel result of one closed round (结盘结果项).  One row per
+-- parcel still on the shelf at closing.
+CREATE TABLE IF NOT EXISTS stocktake_round_items (
+    id               INTEGER PRIMARY KEY,
+    round_id         INTEGER NOT NULL REFERENCES stocktake_rounds(id),
+    parcel_id        INTEGER NOT NULL REFERENCES parcels(id),
+    stay_id          INTEGER NOT NULL REFERENCES shelf_stays(id),
+    classification   TEXT NOT NULL,  -- verified | shortage_candidate | recount
+    present_at_open  INTEGER NOT NULL,
+    verified_scan_id INTEGER REFERENCES stocktake_scans(id),
+    UNIQUE (round_id, parcel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_round_items_round
+    ON stocktake_round_items(round_id);
+
+-- A freeze placed on a parcel.  reason=stocktake_loss freezes are confirmed
+-- by a supervisor from a round's shortage candidates and released by a
+-- recovery; reason=recall rows are not created here (recall sealing stays a
+-- live derivation), the reason space is shared so views can name both
+-- independent hold causes.  Lifting one never touches the other.
+CREATE TABLE IF NOT EXISTS parcel_freezes (
+    id            INTEGER PRIMARY KEY,
+    code          TEXT NOT NULL UNIQUE,
+    parcel_id     INTEGER NOT NULL REFERENCES parcels(id),
+    reason        TEXT NOT NULL,  -- stocktake_loss
+    status        TEXT NOT NULL DEFAULT 'active',  -- active | recovered
+    source_round_id INTEGER REFERENCES stocktake_rounds(id),
+    source_item_id  INTEGER REFERENCES stocktake_round_items(id),
+    shelf_id      INTEGER NOT NULL REFERENCES shelves(id),
+    created_at    INTEGER NOT NULL,
+    created_by    TEXT,
+    note          TEXT,
+    recovered_at  INTEGER,
+    recovered_by  TEXT,
+    recover_note  TEXT,
+    CHECK (reason IN ('stocktake_loss')),
+    CHECK (status IN ('active', 'recovered'))
+);
+CREATE INDEX IF NOT EXISTS idx_freezes_parcel ON parcel_freezes(parcel_id);
+CREATE INDEX IF NOT EXISTS idx_freezes_status ON parcel_freezes(status);
 """
 
 

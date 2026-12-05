@@ -30,13 +30,14 @@ python3 -I seed_transfer_demo.py --base http://127.0.0.1:8090
 
 脚本内的成功写操作都带固定 `op_id`，重跑只会回放首次结果，不会重复占用舱位。
 
-测试（116 个，全部通过）：
+测试（141 个，全部通过）：
 
 ```bash
 python3 -I run_tests.py          # 全部
 python3 -I run_tests.py engine   # 纯引擎
 python3 -I run_tests.py http     # 端到端 HTTP
 python3 -I run_tests.py coldroom # 冷房分装/召回/告知
+python3 -I run_tests.py stocktake # 货架盘点/盘亏冻结
 ```
 
 ## 判定语义
@@ -302,6 +303,79 @@ SLIP-1 rev1（串写）：PKG-ALPHA←C100，PKG-BETA←A100
 - 所有表在同一个 SQLite 文件（WAL），重启后封签、分装修订与来源链、召回、回执、待办、确认记录全部可查；`TestRestartPersistence` 与 `seed_coldroom_demo.py` 的重启/重跑均验证这一点。
 
 
+## 货架盘点与盘亏冻结
+
+冷房边营业边按货架盘点：库位操作、交货、分装、召回与盘点交错进行，所有写操作都是单个 SQLite 立即事务并由持久化逻辑时钟定序，因此任何查询看到的都是「某一次完整操作依次生效」后的状态。实现于 `coldchain/stocktake.py`，与分装/召回共用同一 SQLite 库与 `operations` 幂等表。
+
+### 库位模型
+
+- 每个站点可登记多个货架（`POST /coldroom/shelves`，货架编码全局唯一）。
+- 收货来的旧库存、分装产出的新包裹起初都是**未上架**（`location_kind=unracked`）。员工把本站在库封签放上指定货架（`POST /coldroom/shelves/place`），或在本站货架间移库。同一封签同一时刻至多有一个开放在架记录（`shelf_stays` 上有部分唯一索引保证）。
+- 重复登记到**原货架**视为原地未动（返回 `moved=false`，stay 不变）；换到另一货架则结束旧 stay、开启新 stay。跨站放置返回 409 `wrong_site`。
+- 交货或被分装耗用后包裹**离架**（开放 stay 自动以 `delivered`/`consumed` 结束）；之后若再回架（例如新包裹）是全新 stay。中途离架又回来的包裹按**新入架**处理。
+
+### 扫描分类（以服务接受扫描时的账面为准）
+
+每轮盘点针对一个货架（`POST /coldroom/stocktake/rounds`，`code` 可由服务生成 `ROUND-000001`）；同一货架可以有独立的重叠轮次，互不影响。开盘后逐个提交实扫封签（`POST .../rounds/{ref}/scans`），分类在**接受那一刻**判定并冻结在扫描行上，之后的账面变化不能改写这条实扫：
+
+| classification | 含义 | valid |
+| --- | --- | --- |
+| `on_shelf` | 当时确实在该货架（只证明落中的那一次连续在架） | true |
+| `other_location` | 账上有货但在其他货架，或仍未上架 | false |
+| `unknown_seal` | 账外货：封签在系统中不存在 | false |
+| `delivered_or_consumed` | 已经交货出库或被分装耗用 | false |
+
+每条扫描都保存 `snapshot`（当时的包裹状态/库位/stay id）与 `shelf_at_scan`；对已结盘轮次再扫返回 409 `round_not_open`。
+
+### 结盘语义
+
+`POST .../rounds/{ref}/close` 对**结盘时仍在该架**的每个包裹落一条结果项并冻结整轮结果（`result_json` + `stocktake_round_items`，重启后可查）：
+
+- `verified`：本次连续在架有本轮有效扫描（按 **(封签, stay)** 匹配——离架前的扫描不能证明回来后的新 stay）。
+- `shortage_candidate`：无有效扫描，且自开盘以来一直在架（stay 起点早于开盘时刻）。账上一直在这里却没找到的包裹。
+- `recount`：盘点途中新入架、或离架后又回来（新 stay 起点不早于开盘），需要复点。
+
+另有 `counts.offbook_scans` 统计账外扫描；扫描记录与结盘结果永久保留，`GET /stocktakes/{ref}` 随时可查。
+
+### 主管冻结与现场找回
+
+主管按某轮的盘亏候选确认冻结（`POST .../rounds/{ref}/freezes`，`{seal, by}`），必须**同时**满足，否则拒绝处置且原盘点记录原样保留：
+
+1. 该封签确实是本轮的 `shortage_candidate`（否则 `not_shortage_candidate`）；
+2. 包裹仍处于该次连续在架（开放 stay 与结果项记录的 stay 一致，否则 `stay_changed`）；
+3. 自本轮开盘以来，没有在**别的轮次**被有效扫到（否则 409 `seen_elsewhere`，details 给出是哪一轮）；
+4. 包裹尚无生效盘亏冻结（否则 `freeze_exists`）。
+
+冻结（原因固定为 `stocktake_loss`）后禁止移库、交货和用作分装输入，三处入口统一返回 409 `parcel_sealed` 并在 details 给出冻结编号。员工现场找到后，凭该次冻结与所在货架确认找回（`POST /coldroom/stocktake/freezes/{ref}/recover`，可带 `shelf` 校验），解除该条盘亏冻结；找回本身记为一条 `source=recover_sighting` 的**有效见货**，自动写入该货架所有未结轮次。
+
+批次召回封存与盘亏冻结**独立生效**：召回是实时派生的 `sealed`，盘亏冻结是独立的 `loss_frozen`；解除任一原因都不能绕过另一种限制。包裹查询（`GET /coldroom/parcels/{seal}`）可看到当前库位（`location_kind`/`shelf`/`on_shelf_since`）、冻结原因（`freeze_reasons`）及完整处置记录（`freezes`，含已解除项）。
+
+### 接口一览（规范前缀 `/coldroom`，括号内为别名）
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST/GET | `/coldroom/shelves`（`/shelves`） | 登记货架 / 货架列表（可按 `site` 过滤） |
+| GET | `/coldroom/shelves/{code}`（`/shelves/{code}`） | 货架详情：当前在架封签、相关轮次 |
+| POST | `/coldroom/shelves/place`（`/shelves/place`、`/placements`） | 上架/移库；同架重复登记为原地未动 |
+| POST/GET | `/coldroom/stocktake/rounds`（`/stocktakes`） | 开盘（指定 `shelf`，可选 `code`）/ 轮次列表（`shelf`、`status` 过滤） |
+| GET | `/coldroom/stocktake/rounds/{ref}`（`/stocktakes/{ref}`） | 轮次详情：全部扫描、账外扫描、冻结结果项与 counts |
+| POST | `/coldroom/stocktake/rounds/{ref}/scans`（`/stocktakes/{ref}/scans`） | 提交实扫，分类按当时账面冻结 |
+| POST | `/coldroom/stocktake/rounds/{ref}/close`（`.../close`） | 结盘并保存结果 |
+| POST | `/coldroom/stocktake/rounds/{ref}/freezes`（`/stocktakes/{ref}/freezes`） | 主管确认盘亏冻结 |
+| GET | `/coldroom/stocktake/freezes`（`/freezes`） | 冻结列表（`status`/`reason`/`seal` 过滤） |
+| GET | `/coldroom/stocktake/freezes/{ref}`（`/freezes/{ref}`） | 单次冻结与处置记录 |
+| POST | `/coldroom/stocktake/freezes/{ref}/recover`（`/freezes/{ref}/recover`） | 现场找回，解除冻结并记有效见货 |
+| GET | `/coldroom/stocktake/scans`（`/stocktake-scans`） | 扫描记录查询（`round`/`seal`/`classification`/`valid`） |
+| GET | `/coldroom/stocktake/events`（`/stocktake-events`） | `stocktake_*` 逻辑事件流 |
+
+新业务错误码：`round_exists` / `round_not_open` / `round_not_closed` / `not_shortage_candidate` / `stay_changed` / `seen_elsewhere` / `freeze_exists` / `freeze_not_active` / `wrong_site` / `wrong_shelf` / `parcel_not_on_shelf`（均为 409，校验类仍为 400、资源不存在为 404）。
+
+### 持久化、幂等与测试
+
+- 货架、stay、轮次、扫描、结盘结果、冻结全部落 SQLite（WAL）；服务重启后可继续未结盘点或处置，结盘结果与扫描记录不变。
+- 所有新写操作支持调用方 `op_id`：同号同内容重送回放首次响应（重启后仍生效），同号改内容 409 `op_id_conflict`，校验失败不消耗 op_id。
+- 测试：`python3 -I run_tests.py stocktake`（25 个端到端用例，覆盖四类扫描与冻结、结盘三分类、离架回归按新入架、重叠轮次独立、冻结四条前置条件、召回与盘亏独立、op_id 重放/冲突、重启续办与 6/8 线程并发串行化）。
+
 ## 代码结构
 
 - `coldchain/timeutil.py`：左闭右开区间运算
@@ -314,6 +388,7 @@ SLIP-1 rev1（串写）：PKG-ALPHA←C100，PKG-BETA←A100
 - `coldchain/transfer.py`：应急转运（站点/班次/接单/停接/装车/到站/改派，写操作幂等）
 - `coldchain/planner.py`：纯函数路线规划（同站接续、温区、等待上限、箱位）
 - `coldchain/coldroom.py`：冷房分装（批次/封签/矩阵守恒/修订更正/来源链）、具名召回与封存拦截、整包交货回执、(召回×回执) 告知待办状态机与确认幂等
+- `coldchain/stocktake.py`：货架登记与在架 stay、盘点轮次/实扫分类（按扫描时账面冻结）/结盘三分类、盘亏冻结与找回见货、库位与冻结查询
 - `coldchain/server.py` / `runner.py`：HTTP 路由
-- `tests/`：`test_engine.py`、`test_offsets.py`（纯引擎）、`test_planner.py`（纯规划）、`test_http.py`（端到端 + 重启）、`test_transfer.py`（应急转运端到端）、`test_coldroom.py`（冷房分装/召回/告知端到端，含交错顺序、旧编号失效、确认重放、重启与并发）
+- `tests/`：`test_engine.py`、`test_offsets.py`（纯引擎）、`test_planner.py`（纯规划）、`test_http.py`（端到端 + 重启）、`test_transfer.py`（应急转运端到端）、`test_coldroom.py`（冷房分装/召回/告知端到端，含交错顺序、旧编号失效、确认重放、重启与并发）、`test_stocktake.py`（货架盘点/盘亏冻结端到端，含扫描冻结、结盘语义、冻结前置条件、召回独立、op_id 重放、重启与并发）
 - `seed_demo.py` / `seed_transfer_demo.py` / `seed_coldroom_demo.py`：三个可重复跑的演示种子（幂等）

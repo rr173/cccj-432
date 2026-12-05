@@ -38,6 +38,10 @@ from contextlib import contextmanager
 from typing import Optional
 
 from . import db as dbm
+# Stocktake hooks (shelf stays, shortage freezes) are resolved at call time:
+# stocktake imports this module too, so a top-level attribute lookup breaks the
+# import cycle while keeping the modules' public names available everywhere.
+from . import stocktake as _stocktake
 from .errors import ApiError
 from .service import _body, _text
 from .transfer import _abort, _begin, _finish
@@ -512,6 +516,9 @@ def parcel_view(conn, row, memo=None, recalls=None, with_chain: bool = False) ->
     }
     if with_chain:
         view["chain_edges"] = chain_edges(conn, row["id"], memo)
+    # Shelf location and stocktake-loss freeze state (independent of recall
+    # sealing; resolved via the module-level alias to avoid an import cycle).
+    view.update(_stocktake.parcel_stocktake_view(conn, row["id"]))
     return view
 
 
@@ -907,6 +914,9 @@ def _validate_matrix(conn, input_seals, outputs, *, preserve: Optional[dict] = N
                                f"{[r['code'] for r in blocked]}; repack is blocked",
                                409, {"seal": seal,
                                      "recalls": [r["code"] for r in blocked]})
+            # A shortage-loss freeze blocks repack input independently of
+            # batch recalls.
+            _stocktake.ensure_not_loss_frozen(conn, row["id"], "repack input")
 
     matrix: dict[tuple[str, str], int] = {}
     col_weights: dict[str, int] = {}
@@ -1064,6 +1074,7 @@ def create_repack(conn, body):
                 "UPDATE parcels SET status=?, consumed_at=? WHERE id=?",
                 (PARCEL_CONSUMED, at, row["id"]),
             )
+            _stocktake.end_open_stay(conn, row["id"], at, "consumed")
         _event(conn, at, "coldroom_repack", {
             "slip": slip_code, "site": site["code"],
             "inputs": input_seals,
@@ -1261,6 +1272,7 @@ def create_delivery(conn, body):
                            f"{[r['code'] for r in blocked]}; delivery is blocked",
                            409, {"seal": seal,
                                  "recalls": [r["code"] for r in blocked]})
+        _stocktake.ensure_not_loss_frozen(conn, parcel["id"], "delivery")
         op_id = body.get("op_id")
         cur = conn.execute(
             "INSERT INTO deliveries(receipt, parcel_id, site_id, customer, "
@@ -1271,6 +1283,7 @@ def create_delivery(conn, body):
         delivery_id = cur.lastrowid
         conn.execute("UPDATE parcels SET status=?, delivered_at=? WHERE id=?",
                      (PARCEL_DELIVERED, at, parcel["id"]))
+        _stocktake.end_open_stay(conn, parcel["id"], at, "delivered")
         _event(conn, at, "coldroom_delivery",
                {"receipt": receipt, "seal": seal, "customer": customer,
                 "site": parcel["site_code"], "delivery_id": delivery_id})

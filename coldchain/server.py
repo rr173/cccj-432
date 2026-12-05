@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 from . import db as dbm
-from . import service, transfer, coldroom
+from . import service, transfer, coldroom, stocktake
 from .errors import ApiError
 
 ROUTES = []
@@ -393,6 +393,103 @@ def get_coldroom_confirmations(conn, params):
 @route("GET", "/coldroom/events")
 def get_coldroom_events(conn, params):
     return 200, coldroom.coldroom_events(conn, params.query)
+
+
+# -- shelf stocktaking / shortage freezes -----------------------------------
+#
+# Canonical namespace ``/coldroom/stocktake/...`` with short top-level
+# aliases (``/shelves``, ``/stocktakes``, ``/freezes``) for convenience.
+
+@route("POST", "/coldroom/shelves")
+@route("POST", "/shelves")
+def post_shelf(conn, params):
+    return stocktake.register_shelf(conn, params.body)
+
+
+@route("GET", "/coldroom/shelves")
+@route("GET", "/shelves")
+def get_shelves(conn, params):
+    return 200, stocktake.list_shelves(conn, params.query)
+
+
+@route("GET", "/coldroom/shelves/(?P<code>[^/]+)")
+@route("GET", "/shelves/(?P<code>[^/]+)")
+def get_shelf(conn, params):
+    return 200, stocktake.get_shelf(conn, params.code)
+
+
+@route("POST", "/coldroom/shelves/place")
+@route("POST", "/shelves/place")
+@route("POST", "/coldroom/placements")
+@route("POST", "/placements")
+def post_place(conn, params):
+    return stocktake.place_parcel(conn, params.body)
+
+
+@route("POST", "/coldroom/stocktake/rounds")
+@route("POST", "/stocktakes")
+def post_round(conn, params):
+    return stocktake.open_round(conn, params.body)
+
+
+@route("GET", "/coldroom/stocktake/rounds")
+@route("GET", "/stocktakes")
+def get_rounds(conn, params):
+    return 200, stocktake.list_rounds(conn, params.query)
+
+
+@route("GET", "/coldroom/stocktake/rounds/(?P<ref>[^/]+)")
+@route("GET", "/stocktakes/(?P<ref>[^/]+)")
+def get_round(conn, params):
+    return 200, stocktake.get_round(conn, params.ref)
+
+
+@route("POST", "/coldroom/stocktake/rounds/(?P<ref>[^/]+)/scans")
+@route("POST", "/stocktakes/(?P<ref>[^/]+)/scans")
+def post_scan(conn, params):
+    return stocktake.submit_scan(conn, params.ref, params.body)
+
+
+@route("POST", "/coldroom/stocktake/rounds/(?P<ref>[^/]+)/close")
+@route("POST", "/stocktakes/(?P<ref>[^/]+)/close")
+def post_close_round(conn, params):
+    return stocktake.close_round(conn, params.ref, params.body)
+
+
+@route("GET", "/coldroom/stocktake/scans")
+@route("GET", "/stocktake-scans")
+def get_scans(conn, params):
+    return 200, stocktake.list_scans(conn, params.query)
+
+
+@route("POST", "/coldroom/stocktake/rounds/(?P<ref>[^/]+)/freezes")
+@route("POST", "/stocktakes/(?P<ref>[^/]+)/freezes")
+def post_freeze(conn, params):
+    return stocktake.confirm_shortage_freeze(conn, params.ref, params.body)
+
+
+@route("GET", "/coldroom/stocktake/freezes")
+@route("GET", "/freezes")
+def get_freezes(conn, params):
+    return 200, stocktake.list_freezes(conn, params.query)
+
+
+@route("GET", "/coldroom/stocktake/freezes/(?P<ref>[^/]+)")
+@route("GET", "/freezes/(?P<ref>[^/]+)")
+def get_freeze(conn, params):
+    return 200, stocktake.get_freeze(conn, params.ref)
+
+
+@route("POST", "/coldroom/stocktake/freezes/(?P<ref>[^/]+)/recover")
+@route("POST", "/freezes/(?P<ref>[^/]+)/recover")
+def post_recover_freeze(conn, params):
+    return stocktake.recover_freeze(conn, params.ref, params.body)
+
+
+@route("GET", "/coldroom/stocktake/events")
+@route("GET", "/stocktake-events")
+def get_stocktake_events(conn, params):
+    return 200, stocktake.stocktake_events(conn, params.query)
 
 
 # Hyphenated prefix alias: every canonical /coldroom/... route is also served
